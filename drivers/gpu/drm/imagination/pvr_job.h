@@ -70,6 +70,13 @@ struct pvr_job {
 	/** @apple_armed: Apple: when the job was armed at submit (statistics). */
 	ktime_t apple_armed;
 
+	/**
+	 * @apple_fence: Apple: the fence run_job hands out, allocated with the
+	 * job in the submitting process (pvr_apple_queue_job_init()); NULL once
+	 * taken.
+	 */
+	void *apple_fence;
+
 	/** @ctx: Pointer to owning context. */
 	struct pvr_context *ctx;
 
