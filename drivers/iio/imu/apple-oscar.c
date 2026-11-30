@@ -86,6 +86,30 @@
 
 #define OSCAR_IDLE_MS		3000
 
+/*
+ * J81 M8 bring-up only (not for upstream): observe the UART without touching
+ * the supplies or the reset, log every received byte, and vary the boot.
+ */
+static bool dbg_observe;
+module_param(dbg_observe, bool, 0444);
+MODULE_PARM_DESC(dbg_observe, "open the UART and log it; leave supplies and reset alone");
+static bool dbg_rxlog;
+module_param(dbg_rxlog, bool, 0644);
+MODULE_PARM_DESC(dbg_rxlog, "log every received chunk with its time");
+static uint dbg_baud;
+module_param(dbg_baud, uint, 0444);
+static uint dbg_rom_wait_ms;
+module_param(dbg_rom_wait_ms, uint, 0444);
+static uint dbg_hold_ms = 20;
+module_param(dbg_hold_ms, uint, 0444);
+MODULE_PARM_DESC(dbg_hold_ms, "reset held this long after the last supply (iOS: 20)");
+static uint dbg_pulses;
+module_param(dbg_pulses, uint, 0444);
+MODULE_PARM_DESC(dbg_pulses, "extra iOS-style reset pulses (assert 100 ms, release) while waiting");
+static uint dbg_mask = 7;
+module_param(dbg_mask, uint, 0444);
+MODULE_PARM_DESC(dbg_mask, "supplies to switch on: bit0 power1 (core-supply), bit1 power2 (io-supply), bit2 sensors");
+
 struct oscar_variant {
 	const char *chip;		/* "M7" or "M8", for messages */
 	const char *fw_name;		/* default, when the node names none */
@@ -276,6 +300,13 @@ static size_t oscar_receive_buf(struct serdev_device *serdev, const u8 *data, si
 	struct oscar *o = serdev_device_get_drvdata(serdev);
 	unsigned long flags;
 	size_t i = 0, n;
+
+	if (dbg_rxlog) {
+		dev_info(o->dev, "rx %zu bytes, state %d, t=%lld us\n", count, o->state,
+			 ktime_to_us(ktime_get()));
+		print_hex_dump(KERN_INFO, "oscar rx: ", DUMP_PREFIX_OFFSET, 16, 1,
+			       data, min_t(size_t, count, 64), true);
+	}
 
 	spin_lock_irqsave(&o->lock, flags);
 	switch (o->state) {
@@ -675,29 +706,48 @@ static int oscar_boot(struct oscar *o, const struct firmware *fw)
 	memset(o->line, 0, sizeof(o->line));
 	spin_unlock_irqrestore(&o->lock, flags);
 
-	ret = regulator_enable(o->core);
-	if (ret)
-		goto fail;
-	o->core_on = true;
+	dev_info(o->dev, "power-up mask %u, t=%lld us\n", dbg_mask, ktime_to_us(ktime_get()));
+	if (dbg_mask & 1) {
+		ret = regulator_enable(o->core);
+		if (ret)
+			goto fail;
+		o->core_on = true;
+	}
 	usleep_range(5000, 6000);
-	ret = regulator_enable(o->io);
-	if (ret)
-		goto fail;
-	o->io_on = true;
+	if (dbg_mask & 2) {
+		ret = regulator_enable(o->io);
+		if (ret)
+			goto fail;
+		o->io_on = true;
+	}
 	usleep_range(10000, 11000);
-	ret = regulator_enable(o->sensors);
-	if (ret)
-		goto fail;
-	o->sensors_on = true;
-	msleep(20);
+	if (dbg_mask & 4) {
+		ret = regulator_enable(o->sensors);
+		if (ret)
+			goto fail;
+		o->sensors_on = true;
+	}
+	msleep(dbg_hold_ms);
+	dev_info(o->dev, "reset released, t=%lld us\n", ktime_to_us(ktime_get()));
 	gpiod_set_value_cansleep(o->reset, 0);
 
-	if (!wait_for_completion_timeout(&o->rom_ready,
-					 msecs_to_jiffies(o->variant->rom_ready_ms))) {
-		dev_err(o->dev, "no answer from the %s boot ROM\n", o->variant->chip);
-		ret = -ETIMEDOUT;
-		goto fail;
+	for (i = 0; ; i++) {
+		unsigned int wait = dbg_rom_wait_ms ?: o->variant->rom_ready_ms;
+
+		if (wait_for_completion_timeout(&o->rom_ready, msecs_to_jiffies(wait)))
+			break;
+		if (i >= dbg_pulses) {
+			dev_err(o->dev, "no answer from the %s boot ROM\n", o->variant->chip);
+			ret = -ETIMEDOUT;
+			goto fail;
+		}
+		/* iOS AppleOscarCPU::Reset: assert, 100 ms, release */
+		dev_info(o->dev, "reset pulse %d\n", i + 1);
+		gpiod_set_value_cansleep(o->reset, 1);
+		msleep(100);
+		gpiod_set_value_cansleep(o->reset, 0);
 	}
+	dev_info(o->dev, "boot ROM '?', t=%lld us\n", ktime_to_us(ktime_get()));
 
 	spin_lock_irqsave(&o->lock, flags);
 	o->state = OSCAR_ROM_LOAD;
@@ -825,7 +875,7 @@ static int oscar_probe(struct serdev_device *serdev)
 	o->sensors = devm_regulator_get(dev, "sensors");
 	if (IS_ERR(o->sensors))
 		return dev_err_probe(dev, PTR_ERR(o->sensors), "sensors supply\n");
-	o->reset = devm_gpiod_get(dev, "reset", GPIOD_OUT_HIGH);
+	o->reset = devm_gpiod_get(dev, "reset", dbg_observe ? GPIOD_ASIS : GPIOD_OUT_HIGH);
 	if (IS_ERR(o->reset))
 		return dev_err_probe(dev, PTR_ERR(o->reset), "reset GPIO\n");
 
@@ -858,10 +908,19 @@ static int oscar_probe(struct serdev_device *serdev)
 	ret = devm_serdev_device_open(dev, serdev);
 	if (ret)
 		return dev_err_probe(dev, ret, "cannot open the UART\n");
-	if (serdev_device_set_baudrate(serdev, OSCAR_BAUD) != OSCAR_BAUD)
-		dev_warn(dev, "UART not at %u baud\n", OSCAR_BAUD);
+	{
+		unsigned int baud = dbg_baud ?: OSCAR_BAUD;
+		unsigned int got = serdev_device_set_baudrate(serdev, baud);
+
+		dev_info(dev, "UART at %u baud (asked %u)\n", got, baud);
+	}
 	serdev_device_set_flow_control(serdev, false);
 
+	if (dbg_observe) {
+		dev_info(dev, "observe only: supplies and reset left alone\n");
+		dbg_rxlog = true;
+		return 0;
+	}
 	schedule_work(&o->boot_work);
 	return 0;
 }
@@ -872,7 +931,8 @@ static void oscar_remove(struct serdev_device *serdev)
 
 	cancel_work_sync(&o->boot_work);
 	cancel_delayed_work_sync(&o->idle_work);
-	oscar_power_off(o);
+	if (!dbg_observe)
+		oscar_power_off(o);
 }
 
 static int oscar_suspend(struct device *dev)
